@@ -1,180 +1,166 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8">
-  <title>Excel导入-自选匹配字段更新多维表格</title>
-  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-  <script src="https://lf3-cdn-tos.bytescm.com/obj/static/lark/open-platform-jssdk/1.6.0/feishu.min.js"></script>
-  <style>
-    body{padding:20px;font-family:system-ui,-apple-system}
-    .item{margin:12px 0;}
-    label{display:inline-block;width:120px;}
-    select,input{padding:6px 8px;width:260px;}
-    button{padding:10px 24px;background:#2663eb;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:14px;margin-top:10px}
-    #log{margin-top:20px;padding:15px;background:#f6f7f9;border-radius:6px;min-height:120px}
-  </style>
+    <meta charset="UTF-8">
+    <title>Excel导入-自选匹配字段更新多维表格</title>
+    <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+    <script src="https://lf3-cdn-tos.bytescm.com/obj/static/lark/open-platform-jssdk/1.6.0/feishu.min.js"></script>
+    <style>
+        body{padding:20px;font-family:system-ui, -apple-system}
+        .item{margin:12px 0;}
+        label{display: inline-block;width:120px;}
+        select, input{padding:6px 8px;width:260px;}
+        button{padding:10px 24px;background:#2663eb;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:14px;margin-top:10px}
+        #log{margin-top:20px;padding:15px;background:#f6f7f9;border-radius:6px;min-height:120px}
+    </style>
 </head>
-
 <body>
-  <h3>Excel上传 · 自选字段匹配更新</h3>
+<h3>Excel上传 · 自选字段匹配更新</h3>
 
-  <div class="item">
+<div class="item">
     <label>选择匹配唯一字段：</label>
     <select id="fieldSelect">
-      <option value="">加载中...</option>
+        <option value="">加载中...</option>
     </select>
-  </div>
+</div>
 
-  <div class="item">
+<div class="item">
     <label>上传Excel文件：</label>
     <input type="file" id="fileInput" accept=".xlsx,.xls">
-  </div>
+</div>
 
-  <button id="runBtn">开始匹配并更新</button>
-  <div id="log"></div>
+<button id="runBtn">开始匹配并更新</button>
+<div id="log"></div>
 
-  <script>
-    let feishuSdk = null;
-    let excelData = [];
-    let appToken = "";
-    let tableId = "";
-    let allFields = [];
+<script>
+let feishuSdk = null;
+let excelData = [];
+let appToken = "";
+let tableId = "";
+let allFields = [];
 
-    // 初始化
-    async function initFeishu() {
-      try {
-        feishuSdk = await window.feishuijs.initialize();
+// 初始化
+async function initFeishu() {
+    try {
+        // 新版SDK是挂载在 window.FeiShuJSSDK 上
+        feishuSdk = await window.FeiShuJSSDK.initialize();
         const context = await feishuSdk.getContext();
         appToken = context.appToken;
         tableId = context.tableId;
         log("✅ 自动获取当前表格信息成功");
         // 加载当前表所有字段到下拉框
         await loadTableFields();
-      } catch (err) {
+    } catch (err) {
         log("❌ 初始化失败：" + err.message);
-      }
     }
+}
 
-    // 获取数据表所有字段
-    async function loadTableFields() {
-      const res = await feishuSdk.callApi({
-        api: "bitable:app.table.get",
+// 获取数据表所有字段
+async function loadTableFields() {
+    const res = await feishuSdk.callApi({
+        api: "bitable.app.table.get",
         data: { appToken, tableId }
-      });
-      allFields = res.data.table.fields;
-      const sel = document.getElementById("fieldSelect");
-      sel.innerHTML = "";
-      allFields.forEach(f => {
+    });
+    if (res.code !== 0) {
+        log("❌ 获取表格信息失败：" + res.msg);
+        return;
+    }
+    allFields = res.data.fields;
+    const sel = document.getElementById("fieldSelect");
+    sel.innerHTML = "";
+    allFields.forEach(f => {
         const opt = document.createElement("option");
-        opt.value = f.field_name;
-        opt.innerText = f.field_name;
+        opt.value = f.fieldId;
+        opt.textContent = f.name;
         sel.appendChild(opt);
-      });
-      log("✅ 已加载当前表所有字段，请选择匹配字段");
-    }
-
-    // 监听Excel上传
-    document.getElementById("fileInput").addEventListener("change", function(e) {
-      const file = e.target.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = function(ev) {
-        const data = new Uint8Array(ev.target.result);
-        const wb = XLSX.read(data, { type: "array" });
-        const sheet = wb.Sheets[wb.SheetNames[0]];
-        excelData = XLSX.utils.sheet_to_json(sheet);
-        log(`📥 已读取Excel，共 ${excelData.length} 条数据`);
-      };
-      reader.readAsArrayBuffer(file);
     });
+    log("✅ 字段加载完成，请选择匹配字段");
+}
 
-    // 执行更新
-    document.getElementById("runBtn").addEventListener("click", async function() {
-      const matchField = document.getElementById("fieldSelect").value;
-      if (!matchField) {
-        log("⚠️ 请先选择匹配字段");
-        return;
-      }
-      if (excelData.length === 0) {
-        log("⚠️ 请先上传Excel文件");
-        return;
-      }
-      await batchUpdate(matchField);
-    });
+// 读取Excel
+document.getElementById("fileInput").addEventListener("change", function(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = function(e) {
+        const data = new Uint8Array(e.target.result);
+        const workbook = XLSX.read(data, { type: 'array' });
+        const sheetName = workbook.SheetNames[0];
+        const worksheet = workbook.Sheets[sheetName];
+        excelData = XLSX.utils.sheet_to_json(worksheet);
+        log(`✅ Excel读取完成，共 ${excelData.length} 条数据`);
+    };
+    reader.readAsArrayBuffer(file);
+});
 
-    // 获取所有记录
-    async function getAllRecords() {
-      let records = [];
-      let pageToken = null;
-      do {
-        const res = await feishuSdk.callApi({
-          api: "bitable:app.record.list",
-          data: { appToken, tableId, pageToken, pageSize: 500 }
-        });
-        pageToken = res.data.pageToken;
-        records.push(...res.data.records);
-      } while (pageToken);
-      return records;
-    }
+// 执行更新
+document.getElementById("runBtn").addEventListener("click", async function() {
+    const keyFieldId = document.getElementById("fieldSelect").value;
+    if (!keyFieldId) { log("❌ 请先选择匹配字段"); return; }
+    if (excelData.length === 0) { log("❌ 请先上传Excel文件"); return; }
 
-    // 按选中字段匹配更新
-    async function batchUpdate(matchField) {
-      log("🔍 正在拉取多维表格全部记录...");
-      const tableRecords = await getAllRecords();
-      log(`📋 多维表格现有 ${tableRecords.length} 条记录`);
-
-      // 构建匹配键映射
-      const recordMap = {};
-      tableRecords.forEach(item => {
-        const key = item.fields[matchField];
-        if (key) recordMap[key] = item;
-      });
-
-      log(`🚀 以【${matchField}】为匹配键，开始更新...`);
-
-      for (const row of excelData) {
-        const keyVal = row[matchField];
-        if (!keyVal) {
-          log("⚠️ 跳过：当前行无匹配字段值");
-          continue;
-        }
-        const targetRecord = recordMap[keyVal];
-        if (!targetRecord) {
-          log(`ℹ️ ${matchField}=${keyVal} 未找到，跳过`);
-          continue;
-        }
-
-        // 组装更新字段
-        const updateFields = {};
-        for (const k in row) {
-          if (k !== matchField) {
-            updateFields[k] = row[k];
-          }
-        }
-
-        try {
-          await feishuSdk.callApi({
-            api: "bitable:app.record.update",
+    log("开始批量更新...");
+    for (const row of excelData) {
+        const keyValue = row[Object.keys(row)[0]];
+        const findRes = await feishuSdk.callApi({
+            api: "bitable.app.record.search",
             data: {
-              appToken,
-              tableId,
-              recordId: targetRecord.recordId,
-              fields: updateFields
+                appToken,
+                tableId,
+                params: {
+                    viewId: "",
+                    fieldIds: allFields.map(f => f.fieldId),
+                    filter: {
+                        conditions: [{
+                            fieldId: keyFieldId,
+                            operator: "is",
+                            value: [keyValue]
+                        }]
+                    }
+                }
             }
-          });
-          log(`✅ ${matchField}=${keyVal} 更新成功`);
-        } catch (err) {
-          log(`❌ ${matchField}=${keyVal} 失败：${err.message}`);
+        });
+        if (findRes.code !== 0) {
+            log(`❌ 查询失败：${findRes.msg}`);
+            continue;
         }
-      }
-      log("🎉 全部处理完成");
+        const records = findRes.data.items;
+        if (records.length === 0) {
+            log(`⚠️ 未找到匹配记录：${keyValue}`);
+            continue;
+        }
+        const recordId = records[0].recordId;
+        const fields = {};
+        allFields.forEach(f => {
+            if (row[f.name] !== undefined) {
+                fields[f.fieldId] = row[f.name];
+            }
+        });
+        const updateRes = await feishuSdk.callApi({
+            api: "bitable.app.record.update",
+            data: {
+                appToken,
+                tableId,
+                recordId,
+                fields
+            }
+        });
+        if (updateRes.code === 0) {
+            log(`✅ 更新成功：${keyValue}`);
+        } else {
+            log(`❌ 更新失败：${keyValue} - ${updateRes.msg}`);
+        }
     }
+    log("🎉 全部更新完成！");
+});
 
-    function log(text) {
-      document.getElementById("log").innerHTML += `<div>${text}</div>`;
-    }
+function log(msg) {
+    const logDiv = document.getElementById("log");
+    logDiv.innerHTML += `<div>${msg}</div>`;
+}
 
-    initFeishu();
-  </script>
+// 页面加载后执行初始化
+window.onload = initFeishu;
+</script>
 </body>
 </html>
