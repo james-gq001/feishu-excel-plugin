@@ -1,219 +1,481 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Excel批量导入更新插件</title>
-  <!-- 飞书官方 JSSDK（文档标准引入方式） -->
-  <script src="https://lf3-cdn-tos.bytescm.com/obj/static/lark/open-platform-jssdk/1.6.0/feishu.min.js"></script>
-  <!-- Excel 解析库 -->
-  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-  <style>
-    * {
-      margin: 0;
-      padding: 0;
-      box-sizing: border-box;
-    }
-    body {
-      padding: 20px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: #fff;
-    }
-    .container {
-      max-width: 380px;
-      margin: 0 auto;
-    }
-    h3 {
-      margin-bottom: 16px;
-      font-size: 16px;
-      color: #333;
-    }
-    .form-item {
-      margin-bottom: 14px;
-    }
-    label {
-      display: block;
-      margin-bottom: 6px;
-      font-size: 14px;
-      color: #666;
-    }
-    select, input {
-      width: 100%;
-      padding: 8px 12px;
-      border: 1px solid #e5e6eb;
-      border-radius: 4px;
-      font-size: 14px;
-    }
-    button {
-      width: 100%;
-      padding: 10px 0;
-      background: #1377ed;
-      color: #fff;
-      border: none;
-      border-radius: 4px;
-      font-size: 14px;
-      cursor: pointer;
-    }
-    #log {
-      margin-top: 16px;
-      padding: 12px;
-      background: #f7f8fa;
-      border-radius: 4px;
-      min-height: 120px;
-      font-size: 12px;
-      line-height: 1.5;
-      white-space: pre-wrap;
-    }
-  </style>
-</head>
-
-<body>
-  <div class="container">
-    <h3>Excel 导入 · 按字段匹配更新</h3>
-
-    <div class="form-item">
-      <label>选择匹配字段（唯一值）</label>
-      <select id="matchField">
-        <option value="">加载中...</option>
-      </select>
-    </div>
-
-    <div class="form-item">
-      <label>上传 Excel 文件</label>
-      <input type="file" id="file" accept=".xlsx,.xls" />
-    </div>
-
-    <button id="start">开始执行更新</button>
-    <div id="log"></div>
-  </div>
-
-  <script>
-    let sdk = null;
-    let appToken = "";
-    let tableId = "";
-    let fields = [];
-    let excelData = [];
-
-    // 飞书边栏插件标准初始化（文档规范）
-    window.onload = async function () {
-      printLog("✅ 插件加载中…");
-      try {
-        // 官方标准初始化
-        sdk = await window.FeiShuJSSDK.initialize();
-        const ctx = await sdk.getContext();
-        appToken = ctx.appToken;
-        tableId = ctx.tableId;
-
-        printLog("✅ 获取表格上下文成功");
-        await loadFields();
-      } catch (e) {
-        printLog("❌ 初始化失败：" + e.message);
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Excel 导入 · 按字段匹配更新</title>
+    <!--
+      单文件版说明：
+      1. 必须在「飞书多维表格 → 扩展脚本」宿主内打开，bitable 才可用。
+      2. 运行时会从 cdn.jsdelivr.net 拉取 xlsx 与 @lark-base-open/js-sdk（+esm）。
+         若扩展内白屏，请到开放平台为该应用配置「服务器域名白名单」，加入：
+         https://cdn.jsdelivr.net
+      3. 若贵司策略禁止外网 CDN，请改回使用仓库根目录的 npm run build，部署打包后的 docs/。
+    -->
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
       }
-    };
-
-    // 加载表格字段
-    async function loadFields() {
-      try {
-        const res = await sdk.callApi({
-          api: "bitable.app.table.get",
-          data: { appToken, tableId }
-        });
-        fields = res.data.fields;
-        const sel = document.getElementById("matchField");
-        sel.innerHTML = "";
-        fields.forEach(f => {
-          const opt = document.createElement("option");
-          opt.value = f.fieldId;
-          opt.textContent = f.name;
-          sel.appendChild(opt);
-        });
-        printLog("✅ 字段加载完成");
-      } catch (e) {
-        printLog("❌ 加载字段失败：" + e.message);
+      body {
+        padding: 16px;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', sans-serif;
+        background: #fff;
+        color: #333;
       }
-    }
+      #app {
+        max-width: 400px;
+        margin: 0 auto;
+      }
+      h3 {
+        margin-bottom: 14px;
+        font-size: 16px;
+        font-weight: 600;
+      }
+      .form-item {
+        margin-bottom: 12px;
+      }
+      label {
+        display: block;
+        margin-bottom: 6px;
+        font-size: 13px;
+        color: #666;
+      }
+      select,
+      input[type='file'] {
+        width: 100%;
+        padding: 8px 10px;
+        border: 1px solid #e5e6eb;
+        border-radius: 4px;
+        font-size: 14px;
+      }
+      button#start {
+        width: 100%;
+        margin-top: 4px;
+        padding: 10px 0;
+        background: #1377ed;
+        color: #fff;
+        border: none;
+        border-radius: 4px;
+        font-size: 14px;
+        cursor: pointer;
+      }
+      button#start:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      .hint {
+        font-size: 12px;
+        color: #8f959e;
+        line-height: 1.45;
+        margin: 8px 0 4px;
+      }
+      #log {
+        margin-top: 14px;
+        padding: 10px 12px;
+        background: #f7f8fa;
+        border-radius: 4px;
+        min-height: 120px;
+        max-height: 240px;
+        overflow: auto;
+        font-size: 12px;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        font-family: ui-monospace, SFMono-Regular, monospace;
+      }
+      .err {
+        color: #d83931;
+        font-size: 12px;
+        margin-top: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module">
+      import * as XLSX from 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/+esm';
+      import { bitable, FieldType, IOpenSegmentType } from 'https://cdn.jsdelivr.net/npm/@lark-base-open/js-sdk@1.0.2/+esm';
 
-    // 读取 Excel
-    document.getElementById("file").addEventListener("change", function (e) {
-      const file = e.target.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = function (e) {
-        const data = new Uint8Array(e.target.result);
-        const wb = XLSX.read(data, { type: "array" });
-        const sheet = wb.Sheets[wb.SheetNames[0]];
-        excelData = XLSX.utils.sheet_to_json(sheet);
-        printLog(`✅ Excel 读取完成：共 ${excelData.length} 条`);
-      };
-      reader.readAsArrayBuffer(file);
-    });
+      const WRITABLE_TYPES = new Set([
+        FieldType.Text,
+        FieldType.Number,
+        FieldType.Phone,
+        FieldType.Url,
+        FieldType.Email,
+        FieldType.Checkbox,
+        FieldType.Currency,
+        FieldType.Progress,
+        FieldType.Rating,
+        FieldType.Barcode,
+      ]);
 
-    // 执行更新
-    document.getElementById("start").onclick = async function () {
-      const matchFieldId = document.getElementById("matchField").value;
-      if (!matchFieldId) return printLog("❌ 请选择匹配字段");
-      if (excelData.length === 0) return printLog("❌ 请上传 Excel");
+      const SKIP_MATCH_TYPES = new Set([
+        FieldType.Attachment,
+        FieldType.Lookup,
+        FieldType.Formula,
+        FieldType.DuplexLink,
+        FieldType.SingleLink,
+        FieldType.NotSupport,
+        FieldType.Denied,
+      ]);
 
-      printLog("🔁 开始批量更新…");
-
-      for (const row of excelData) {
-        const key = row[Object.keys(row)[0]];
-        if (!key) continue;
-
-        try {
-          // 查询记录
-          const searchRes = await sdk.callApi({
-            api: "bitable.app.record.search",
-            data: {
-              appToken,
-              tableId,
-              params: {
-                filter: {
-                  conditions: [{
-                    fieldId: matchFieldId,
-                    operator: "is",
-                    value: [key]
-                  }]
-                }
-              }
+      function openCellToComparableString(val) {
+        if (val === null || val === undefined) return '';
+        if (typeof val === 'string') return val.trim();
+        if (typeof val === 'number' && !Number.isNaN(val)) return String(val);
+        if (typeof val === 'boolean') return val ? 'true' : 'false';
+        if (Array.isArray(val)) {
+          if (val.length === 0) return '';
+          const first = val[0];
+          if (first && typeof first === 'object' && 'type' in first) {
+            if (first.type === IOpenSegmentType.Text || first.type === 'text') {
+              return val.map((s) => s.text ?? '').join('').trim();
             }
-          });
-
-          const records = searchRes.data?.items || [];
-          if (records.length === 0) {
-            printLog(`⚠️ 未找到：${key}`);
-            continue;
+            if (first.type === IOpenSegmentType.Url || first.type === 'url') {
+              return val.map((s) => (s.link || s.text || '').trim()).join('').trim();
+            }
           }
+        }
+        if (typeof val === 'object' && val !== null && 'text' in val) {
+          return String(val.text ?? '').trim();
+        }
+        return String(val).trim();
+      }
 
-          // 构造更新字段
-          const updateFields = {};
-          fields.forEach(f => {
-            if (row[f.name] !== undefined) updateFields[f.fieldId] = row[f.name];
-          });
-
-          // 更新记录
-          await sdk.callApi({
-            api: "bitable.app.record.update",
-            data: {
-              appToken,
-              tableId,
-              recordId: records[0].recordId,
-              fields: updateFields
-            }
-          });
-
-          printLog(`✅ 更新成功：${key}`);
-        } catch (e) {
-          printLog(`❌ 更新失败：${key} → ${e.message}`);
+      function excelCellToOpenValue(fieldType, raw) {
+        const s = raw.trim();
+        if (s === '') return null;
+        switch (fieldType) {
+          case FieldType.Text:
+          case FieldType.Barcode:
+            return [{ type: IOpenSegmentType.Text, text: s }];
+          case FieldType.Email:
+            return [{ type: IOpenSegmentType.Text, text: s }];
+          case FieldType.Number:
+          case FieldType.Progress:
+          case FieldType.Rating:
+          case FieldType.Currency: {
+            const n = Number(String(s).replace(/,/g, ''));
+            if (Number.isNaN(n)) return null;
+            return n;
+          }
+          case FieldType.Phone:
+            return s;
+          case FieldType.Url: {
+            const link = /^https?:\/\//i.test(s) ? s : `https://${s}`;
+            return [{ type: IOpenSegmentType.Url, text: s, link }];
+          }
+          case FieldType.Checkbox: {
+            const low = s.toLowerCase();
+            return ['true', '1', 'yes', 'y', '是', '✓', 'x'].includes(low);
+          }
+          default:
+            return null;
         }
       }
-      printLog("🎉 全部执行完成！");
-    };
 
-    function printLog(text) {
-      const log = document.getElementById("log");
-      log.textContent = text + "\n" + log.textContent;
-    }
-  </script>
-</body>
+      function parseExcel(file) {
+        return file.arrayBuffer().then((buf) => {
+          const wb = XLSX.read(buf, { type: 'array' });
+          const sheet = wb.Sheets[wb.SheetNames[0]];
+          const matrix = XLSX.utils.sheet_to_json(sheet, {
+            header: 1,
+            defval: '',
+            raw: false,
+          });
+          if (!matrix.length) return { headers: [], rows: [] };
+          const headers = matrix[0].map((h) => String(h ?? '').trim());
+          const rows = [];
+          for (let r = 1; r < matrix.length; r++) {
+            const line = matrix[r];
+            if (!line || !line.some((c) => String(c ?? '').trim() !== '')) continue;
+            const obj = {};
+            for (let c = 0; c < headers.length; c++) {
+              const key = headers[c] || `列${c + 1}`;
+              obj[key] = String(line[c] ?? '').trim();
+            }
+            rows.push(obj);
+          }
+          return { headers, rows };
+        });
+      }
+
+      async function fetchAllRecordsPaged() {
+        const table = await bitable.base.getActiveTable();
+        const all = [];
+        let pageToken;
+        const pageSize = 200;
+        for (;;) {
+          const res = await table.getRecordsByPage({
+            pageSize,
+            pageToken,
+            stringValue: true,
+          });
+          all.push(...res.records);
+          if (!res.hasMore) break;
+          pageToken = res.pageToken;
+        }
+        return all;
+      }
+
+      function normKey(s) {
+        return s.trim().toLowerCase();
+      }
+
+      function escapeHtml(s) {
+        return String(s)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function escapeAttr(s) {
+        return escapeHtml(s).replace(/'/g, '&#39;');
+      }
+
+      function printLog(state, line) {
+        const next = state.log ? `${state.log}\n${line}` : line;
+        return { ...state, log: next };
+      }
+
+      async function bootstrap() {
+        const root = document.querySelector('#app');
+        if (!root) return;
+        const app = root;
+
+        let state = {
+          fieldMetas: [],
+          excelHeaders: [],
+          excelRows: [],
+          tableKeyFieldId: '',
+          excelKeyHeader: '',
+          log: '',
+          busy: false,
+          err: '',
+          ready: false,
+        };
+
+        async function initBitable() {
+          try {
+            const table = await bitable.base.getActiveTable();
+            const fieldMetas = await table.getFieldMetaList();
+            const tableName = await table.getName();
+            state = {
+              ...state,
+              fieldMetas,
+              ready: true,
+              err: '',
+              log: `✅ 已连接当前数据表「${tableName}」，字段 ${fieldMetas.length} 个。`,
+            };
+          } catch (e) {
+            state = {
+              ...state,
+              ready: false,
+              err: e instanceof Error ? e.message : '无法连接多维表格（请在表格内打开并检查权限）。',
+              log: '',
+            };
+          }
+          render();
+        }
+
+        function matchFieldOptions() {
+          return state.fieldMetas
+            .filter((m) => !SKIP_MATCH_TYPES.has(m.type))
+            .map((m) => `<option value="${escapeAttr(m.id)}">${escapeHtml(m.name)}</option>`)
+            .join('');
+        }
+
+        function excelKeyOptions() {
+          return state.excelHeaders
+            .map((h) => `<option value="${escapeAttr(h)}">${escapeHtml(h)}</option>`)
+            .join('');
+        }
+
+        function render() {
+          const keyOpts = matchFieldOptions();
+          const exOpts = excelKeyOptions();
+
+          app.innerHTML = `
+      <h3>Excel 导入 · 按字段匹配更新</h3>
+
+      <div class="form-item">
+        <label>选择匹配唯一字段（表格中的列）</label>
+        <select id="tableKey" ${state.ready && keyOpts ? '' : 'disabled'}>
+          <option value="">${state.ready ? '— 请选择 —' : '加载中…'}</option>
+          ${keyOpts}
+        </select>
+      </div>
+
+      <div class="form-item">
+        <label>Excel 中作为唯一键的列（表头名，须与首行一致）</label>
+        <select id="excelKey" ${state.excelHeaders.length ? '' : 'disabled'}>
+          <option value="">${state.excelHeaders.length ? '— 请选择 —' : '请先上传 Excel'}</option>
+          ${exOpts}
+        </select>
+      </div>
+
+      <p class="hint">其余列：当 Excel 表头与多维表格<strong>字段名称</strong>完全一致时，会自动写入（仅支持文本/数字/电话/链接/邮箱/勾选/货币/进度/评分/条码等）。</p>
+
+      <div class="form-item">
+        <label>上传 Excel 文件（读第一个工作表）</label>
+        <input type="file" id="file" accept=".xlsx,.xls" />
+      </div>
+
+      ${state.err ? `<p class="err">${escapeHtml(state.err)}</p>` : ''}
+
+      <button type="button" id="start" ${state.busy || !state.ready ? 'disabled' : ''}>开始匹配并更新</button>
+      <div id="log">${escapeHtml(state.log || '')}</div>
+    `;
+
+          const selTable = app.querySelector('#tableKey');
+          const selExcel = app.querySelector('#excelKey');
+          if (selTable && state.tableKeyFieldId) selTable.value = state.tableKeyFieldId;
+          if (selExcel && state.excelKeyHeader) selExcel.value = state.excelKeyHeader;
+
+          selTable?.addEventListener('change', () => {
+            state = { ...state, tableKeyFieldId: selTable.value };
+          });
+          selExcel?.addEventListener('change', () => {
+            state = { ...state, excelKeyHeader: selExcel.value };
+          });
+
+          app.querySelector('#file')?.addEventListener('change', async (e) => {
+            const f = e.target.files?.[0];
+            if (!f) return;
+            state = printLog({ ...state, err: '' }, '📎 正在读取 Excel…');
+            render();
+            try {
+              const { headers, rows } = await parseExcel(f);
+              if (!headers.length) throw new Error('未解析到表头');
+              state = printLog(
+                {
+                  ...state,
+                  excelHeaders: headers,
+                  excelRows: rows,
+                  excelKeyHeader: headers[0] ?? '',
+                  err: '',
+                },
+                `✅ Excel 读取完成，共 ${rows.length} 条数据`,
+              );
+            } catch (er) {
+              state = printLog(
+                {
+                  ...state,
+                  excelHeaders: [],
+                  excelRows: [],
+                  err: er instanceof Error ? er.message : String(er),
+                },
+                `❌ Excel 读取失败：${er instanceof Error ? er.message : String(er)}`,
+              );
+            }
+            render();
+          });
+
+          app.querySelector('#start')?.addEventListener('click', () => void runUpdate());
+        }
+
+        async function runUpdate() {
+          if (state.busy) return;
+          if (!state.tableKeyFieldId) {
+            state = printLog(state, '❌ 请先在表格中选择「匹配唯一字段」');
+            render();
+            return;
+          }
+          if (!state.excelKeyHeader) {
+            state = printLog(state, '❌ 请选择 Excel 中作为唯一键的列');
+            render();
+            return;
+          }
+          if (state.excelRows.length === 0) {
+            state = printLog(state, '❌ 请先上传含数据的 Excel');
+            render();
+            return;
+          }
+
+          state = { ...state, busy: true, err: '' };
+          render();
+          state = printLog(state, '🔁 开始匹配并更新…');
+          render();
+
+          try {
+            const table = await bitable.base.getActiveTable();
+            const metaByName = new Map();
+            for (const fm of state.fieldMetas) {
+              metaByName.set(fm.name.trim(), fm);
+            }
+
+            const excelByKey = new Map();
+            for (const row of state.excelRows) {
+              const k = normKey(row[state.excelKeyHeader] ?? '');
+              if (!k) continue;
+              excelByKey.set(k, row);
+            }
+            state = printLog(state, `📊 Excel 有效键：${excelByKey.size} 个`);
+            render();
+
+            const records = await fetchAllRecordsPaged();
+            state = printLog(state, `📋 表格记录：${records.length} 条`);
+            render();
+
+            const updates = [];
+            let matched = 0;
+            for (const rec of records) {
+              const raw = rec.fields[state.tableKeyFieldId];
+              const key = normKey(openCellToComparableString(raw));
+              if (!key) continue;
+              const row = excelByKey.get(key);
+              if (!row) continue;
+              matched++;
+
+              const fields = {};
+              for (const [header, cellStr] of Object.entries(row)) {
+                if (header === state.excelKeyHeader) continue;
+                const meta = metaByName.get(header.trim());
+                if (!meta || meta.id === state.tableKeyFieldId) continue;
+                const ft = meta.type;
+                if (!WRITABLE_TYPES.has(ft)) continue;
+                const val = excelCellToOpenValue(ft, cellStr);
+                if (val !== null) fields[meta.id] = val;
+              }
+
+              if (Object.keys(fields).length) {
+                updates.push({ recordId: rec.recordId, fields });
+              }
+            }
+            state = printLog(state, `🔗 键匹配成功：${matched} 条；待写入字段的记录：${updates.length} 条`);
+            render();
+
+            const chunk = 200;
+            let done = 0;
+            for (let i = 0; i < updates.length; i += chunk) {
+              const slice = updates.slice(i, i + chunk);
+              await table.setRecords(slice);
+              done += slice.length;
+              state = printLog(state, `⬆️ 已提交 ${done} / ${updates.length}`);
+              render();
+            }
+            state = printLog(state, '🎉 全部执行完成');
+          } catch (e) {
+            state = printLog(state, `❌ 执行失败：${e instanceof Error ? e.message : String(e)}`);
+          } finally {
+            state = { ...state, busy: false };
+            render();
+          }
+        }
+
+        await initBitable();
+      }
+
+      bootstrap().catch((e) => {
+        const app = document.querySelector('#app');
+        if (app) {
+          app.innerHTML = `<p class="err">脚本依赖加载失败（请检查网络或将 cdn.jsdelivr.net 加入白名单）：${escapeHtml(
+            e instanceof Error ? e.message : String(e),
+          )}</p>`;
+        }
+      });
+    </script>
+  </body>
 </html>
