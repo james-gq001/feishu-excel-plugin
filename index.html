@@ -22,7 +22,7 @@
         color: #333;
       }
       #app {
-        max-width: 480px;
+        max-width: 400px;
         margin: 0 auto;
       }
       h3 {
@@ -47,24 +47,6 @@
         border-radius: 4px;
         font-size: 14px;
       }
-      #maps {
-        margin-top: 8px;
-      }
-      .row-map {
-        display: grid;
-        grid-template-columns: 1fr 1fr auto;
-        gap: 8px;
-        align-items: end;
-        margin-bottom: 10px;
-      }
-      .row-map label {
-        margin-top: 0;
-      }
-      .row-map .secondary {
-        margin-top: 18px;
-        padding: 6px 10px;
-        width: auto;
-      }
       button#start {
         width: 100%;
         margin-top: 4px;
@@ -78,21 +60,6 @@
       }
       button#start:disabled {
         opacity: 0.55;
-        cursor: not-allowed;
-      }
-      button.secondary {
-        margin-top: 8px;
-        padding: 8px 12px;
-        width: 100%;
-        background: #fff;
-        color: #1377ed;
-        border: 1px solid #1377ed;
-        border-radius: 4px;
-        font-size: 13px;
-        cursor: pointer;
-      }
-      button.secondary:disabled {
-        opacity: 0.5;
         cursor: not-allowed;
       }
       .hint {
@@ -321,23 +288,21 @@
         return { ...state, log: next };
       }
 
-      async function prefetchSelectNameMaps(table, mappings, metaById) {
+      async function prefetchSelectNameMaps(table, fieldMetas) {
         const byField = new Map();
-        for (const m of mappings) {
-          const meta = metaById.get(m.fieldId);
-          if (!meta || byField.has(m.fieldId)) continue;
+        for (const meta of fieldMetas) {
           if (meta.type === FieldType.SingleSelect) {
-            const f = await table.getFieldById(m.fieldId);
+            const f = await table.getFieldById(meta.id);
             const opts = await f.getOptions();
             byField.set(
-              m.fieldId,
+              meta.id,
               new Map(opts.map((o) => [o.name.trim().toLowerCase(), o.id])),
             );
           } else if (meta.type === FieldType.MultiSelect) {
-            const f = await table.getFieldById(m.fieldId);
+            const f = await table.getFieldById(meta.id);
             const opts = await f.getOptions();
             byField.set(
-              m.fieldId,
+              meta.id,
               new Map(opts.map((o) => [o.name.trim().toLowerCase(), o.id])),
             );
           }
@@ -356,7 +321,6 @@
           excelRows: [],
           tableKeyFieldId: '',
           excelKeyHeader: '',
-          mappings: [],
           log: '',
           busy: false,
           err: '',
@@ -427,39 +391,7 @@
         <input type="file" id="file" accept=".xlsx,.xls" />
       </div>
 
-      <p class="hint">4. 指定<strong>需要更新的列</strong>（单选/多选请填与选项<strong>名称</strong>一致；多选可用逗号分隔）</p>
-
-      <div id="maps">
-        ${state.mappings
-          .map(
-            (m, i) => `
-        <div class="row-map" data-i="${i}">
-          <div>
-            <label>Excel 列</label>
-            <select class="ex" data-i="${i}">
-              <option value="">—</option>
-              ${state.excelHeaders.map((h) => `<option value="${escapeAttr(h)}" ${h === m.excelHeader ? 'selected' : ''}>${escapeHtml(h)}</option>`).join('')}
-            </select>
-          </div>
-          <div>
-            <label>表格字段</label>
-            <select class="tb" data-i="${i}">
-              <option value="">—</option>
-              ${state.fieldMetas
-                .filter((fm) => WRITABLE_TYPES.has(fm.type))
-                .map(
-                  (f) =>
-                    `<option value="${escapeAttr(f.id)}" ${f.id === m.fieldId ? 'selected' : ''}>${escapeHtml(f.name)}</option>`,
-                )
-                .join('')}
-            </select>
-          </div>
-          <button type="button" class="secondary rm" data-i="${i}">删除</button>
-        </div>`,
-          )
-          .join('')}
-      </div>
-      <button type="button" class="secondary" id="addMap" ${state.excelHeaders.length && state.ready ? '' : 'disabled'}>添加一列映射</button>
+      <p class="hint">除唯一键列外，<strong>Excel 表头与多维表格字段名称完全一致</strong>的列会自动写入（单选/多选填选项名称，多选可用逗号分隔）。</p>
 
       ${state.err ? `<p class="err">${escapeHtml(state.err)}</p>` : ''}
 
@@ -493,10 +425,9 @@
                   excelHeaders: headers,
                   excelRows: rows,
                   excelKeyHeader: headers[0] ?? '',
-                  mappings: [],
                   err: '',
                 },
-                `✅ Excel 读取完成，共 ${rows.length} 条；请点击「添加一列映射」指定要更新的列。`,
+                `✅ Excel 读取完成，共 ${rows.length} 条。`,
               );
             } catch (er) {
               state = printLog(
@@ -504,43 +435,11 @@
                   ...state,
                   excelHeaders: [],
                   excelRows: [],
-                  mappings: [],
                   err: er instanceof Error ? er.message : String(er),
                 },
                 `❌ Excel 读取失败：${er instanceof Error ? er.message : String(er)}`,
               );
             }
-            render();
-          });
-
-          app.querySelectorAll('select.ex').forEach((el) => {
-            el.addEventListener('change', () => {
-              const i = Number(el.dataset.i);
-              const next = [...state.mappings];
-              if (next[i]) next[i] = { ...next[i], excelHeader: el.value };
-              state = { ...state, mappings: next };
-            });
-          });
-          app.querySelectorAll('select.tb').forEach((el) => {
-            el.addEventListener('change', () => {
-              const i = Number(el.dataset.i);
-              const next = [...state.mappings];
-              if (next[i]) next[i] = { ...next[i], fieldId: el.value };
-              state = { ...state, mappings: next };
-            });
-          });
-          app.querySelectorAll('button.rm').forEach((el) => {
-            el.addEventListener('click', () => {
-              const i = Number(el.dataset.i);
-              state = { ...state, mappings: state.mappings.filter((_, j) => j !== i) };
-              render();
-            });
-          });
-
-          app.querySelector('#addMap')?.addEventListener('click', () => {
-            const h = state.excelHeaders[0] ?? '';
-            const f = state.fieldMetas.find((fm) => WRITABLE_TYPES.has(fm.type))?.id ?? '';
-            state = { ...state, mappings: [...state.mappings, { excelHeader: h, fieldId: f }] };
             render();
           });
 
@@ -564,17 +463,6 @@
             render();
             return;
           }
-          const usable = state.mappings.filter((m) => m.excelHeader && m.fieldId);
-          if (!usable.length) {
-            state = printLog(state, '❌ 请至少添加一条「Excel 列 → 表格字段」映射');
-            render();
-            return;
-          }
-          if (usable.some((m) => m.fieldId === state.tableKeyFieldId)) {
-            state = printLog(state, '❌ 映射里不要包含「匹配键」字段本身');
-            render();
-            return;
-          }
 
           state = { ...state, busy: true, err: '' };
           render();
@@ -583,12 +471,12 @@
 
           try {
             const table = await bitable.base.getActiveTable();
-            const metaById = new Map();
+            const metaByName = new Map();
             for (const fm of state.fieldMetas) {
-              metaById.set(fm.id, fm);
+              metaByName.set(fm.name.trim(), fm);
             }
 
-            const nameMaps = await prefetchSelectNameMaps(table, usable, metaById);
+            const nameMaps = await prefetchSelectNameMaps(table, state.fieldMetas);
 
             const excelByKey = new Map();
             for (const row of state.excelRows) {
@@ -614,17 +502,18 @@
               matched++;
 
               const fields = {};
-              for (const map of usable) {
-                const meta = metaById.get(map.fieldId);
-                if (!meta) continue;
-                const cellStr = row[map.excelHeader] ?? '';
+              for (const [header, cellStr] of Object.entries(row)) {
+                if (header === state.excelKeyHeader) continue;
+                const meta = metaByName.get(header.trim());
+                if (!meta || meta.id === state.tableKeyFieldId) continue;
                 const ft = meta.type;
+                if (!WRITABLE_TYPES.has(ft)) continue;
                 const selectMap =
                   ft === FieldType.SingleSelect || ft === FieldType.MultiSelect
-                    ? nameMaps.get(map.fieldId)
+                    ? nameMaps.get(meta.id)
                     : undefined;
                 const val = excelStringToOpenValue(ft, cellStr, selectMap);
-                if (val !== null) fields[map.fieldId] = val;
+                if (val !== null) fields[meta.id] = val;
               }
 
               if (Object.keys(fields).length) {
