@@ -96,6 +96,7 @@
         bitable,
         FieldType,
         IOpenSegmentType,
+        checkers,
       } from 'https://cdn.jsdelivr.net/npm/@lark-base-open/js-sdk@1.0.2/+esm';
 
       const WRITABLE_TYPES = new Set([
@@ -181,6 +182,10 @@
         if (typeof val === 'string') return val.trim();
         if (typeof val === 'number' && !Number.isNaN(val)) return String(val);
         if (typeof val === 'boolean') return val ? 'true' : 'false';
+        if (checkers.isAutoNumber(val)) {
+          const inner = val.value;
+          return inner === null || inner === undefined ? '' : String(inner).trim();
+        }
         if (Array.isArray(val)) {
           if (val.length === 0) return '';
           const first = val[0];
@@ -219,8 +224,14 @@
         return ms;
       }
 
-      /** Excel 人员列：ou_/on_ 为 open_id；邮箱；否则按姓名写入（由飞书解析） */
-      function excelStringToOpenUsers(raw, allowMultiple) {
+      /**
+       * 人员字段写入要求：IOpenUser.id 必须是飞书 open_id（ou_ 开头）。
+       * 邮箱、姓名不能作为 id，否则会报 please check the correctness of user id。
+       * 对邮箱/姓名：用当前表中已有人员单元格建索引后再解析（见 buildUserOpenIdIndex）。
+       */
+      function excelStringToOpenUsers(raw, allowMultiple, userIdIndex) {
+        const byEmail = userIdIndex && userIdIndex.byEmail;
+        const byName = userIdIndex && userIdIndex.byName;
         const parts = raw
           .split(/[,，;；、\s]+/)
           .map((p) => p.trim())
@@ -230,16 +241,55 @@
         for (let i = 0; i < max && i < parts.length; i++) {
           const p = parts[i];
           if (!p) continue;
-          if (/^ou_[\w-]+$/i.test(p) || /^on_[\w-]+$/i.test(p)) list.push({ id: p });
-          else if (/^\S+@\S+\.\S+$/.test(p)) list.push({ id: p, email: p });
-          else list.push({ id: p, name: p });
+          if (/^ou_[\w-]+$/i.test(p)) {
+            list.push({ id: p });
+            continue;
+          }
+          if (/^on_[\w-]+$/i.test(p)) {
+            list.push({ id: p });
+            continue;
+          }
+          if (/^\S+@\S+\.\S+$/.test(p)) {
+            const id = byEmail && byEmail.get(normKey(p));
+            if (id) list.push({ id, email: p });
+            continue;
+          }
+          const id = byName && byName.get(normKey(p));
+          if (id) list.push({ id, name: p });
         }
         return list.length ? list : null;
+      }
+
+      /** 从当前表所有「人员」列已有单元格收集 name / email / enName → open_id，供 Excel 姓名或邮箱对齐 */
+      function buildUserOpenIdIndex(records, fieldMetas) {
+        const byName = new Map();
+        const byEmail = new Map();
+        const userFieldIds = fieldMetas
+          .filter((m) => m.type === FieldType.User)
+          .map((m) => m.id);
+        for (const rec of records) {
+          for (const fid of userFieldIds) {
+            const v = rec.fields[fid];
+            if (v === null || v === undefined) continue;
+            const arr = Array.isArray(v) ? v : [v];
+            for (const u of arr) {
+              if (!u || typeof u !== 'object' || typeof u.id !== 'string') continue;
+              const oid = u.id;
+              if (!/^ou_[\w-]+$/i.test(oid)) continue;
+              byName.set(normKey(oid), oid);
+              if (u.name && String(u.name).trim()) byName.set(normKey(String(u.name).trim()), oid);
+              if (u.enName && String(u.enName).trim()) byName.set(normKey(String(u.enName).trim()), oid);
+              if (u.email && String(u.email).trim()) byEmail.set(normKey(String(u.email).trim()), oid);
+            }
+          }
+        }
+        return { byName, byEmail };
       }
 
       function excelStringToOpenValue(fieldType, raw, helpers) {
         const selectLowerToId = helpers && helpers.selectLowerToId;
         const userMultiple = helpers && helpers.userMultiple;
+        const userIdIndex = helpers && helpers.userIdIndex;
         const s = raw.trim();
         if (s === '') return null;
         switch (fieldType) {
@@ -272,7 +322,7 @@
             return ms;
           }
           case FieldType.User: {
-            return excelStringToOpenUsers(s, !!userMultiple);
+            return excelStringToOpenUsers(s, !!userMultiple, userIdIndex);
           }
           case FieldType.SingleSelect: {
             if (!selectLowerToId) return null;
@@ -333,7 +383,8 @@
           const res = await table.getRecordsByPage({
             pageSize,
             pageToken,
-            stringValue: true,
+            /** 必须为 false，人员等字段才能拿到带 open_id 的对象，用于姓名/邮箱反查 */
+            stringValue: false,
           });
           all.push(...res.records);
           if (!res.hasMore) break;
@@ -466,7 +517,7 @@
         <input type="file" id="file" accept=".xlsx,.xls" />
       </div>
 
-      <p class="hint">除唯一键列外，<strong>Excel 表头与多维表格字段名称完全一致</strong>的列会自动写入。日期按 Excel 原值解析；人员列支持 <code>ou_</code>/<code>on_</code>、邮箱或姓名，多人用逗号分隔（单人选多人时只取第一个）。</p>
+      <p class="hint">除唯一键列外，<strong>Excel 表头与多维表格字段名称完全一致</strong>的列会自动写入。日期按 Excel 原值解析；人员列须填 <code>ou_</code> 开头的 open_id（可选 <code>on_</code>）；填邮箱或姓名时，会与<strong>本表中任一人员列已出现过的成员</strong>匹配（未在表中出现过的无法解析）。多人用逗号分隔（单人多成员字段只取第一个）。</p>
 
       ${state.err ? `<p class="err">${escapeHtml(state.err)}</p>` : ''}
 
@@ -566,6 +617,8 @@
             state = printLog(state, `📋 表格记录：${records.length} 条`);
             render();
 
+            const userIdIndex = buildUserOpenIdIndex(records, state.fieldMetas);
+
             const updates = [];
             let matched = 0;
             for (const rec of records) {
@@ -595,6 +648,7 @@
                 const val = excelStringToOpenValue(ft, cellStr, {
                   selectLowerToId,
                   userMultiple,
+                  userIdIndex,
                 });
                 if (val !== null) fields[meta.id] = val;
               }
