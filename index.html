@@ -126,6 +126,37 @@
         FieldType.Denied,
       ]);
 
+      /** 中国（无夏令时）：墙钟时间 → UTC 毫秒，与 Excel 在中国使用时区展示一致 */
+      const CHINA_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+      function chinaWallTimeToUtcMs(year, month1to12, day, hour = 0, minute = 0, second = 0, ms = 0) {
+        return Date.UTC(year, month1to12 - 1, day, hour, minute, second, ms) - CHINA_OFFSET_MS;
+      }
+
+      /** 将任意 Date 按 Asia/Shanghai 格式化为与 Excel 常见展示一致的字符串（用于唯一键等） */
+      function formatDateTimeChina(d) {
+        if (!(d instanceof Date) || Number.isNaN(d.getTime())) return '';
+        const parts = new Intl.DateTimeFormat('en-GB', {
+          timeZone: 'Asia/Shanghai',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hourCycle: 'h23',
+        }).formatToParts(d);
+        const get = (type) => parts.find((p) => p.type === type)?.value ?? '';
+        const y = get('year');
+        const m = get('month');
+        const day = get('day');
+        const hh = get('hour');
+        const mm = get('minute');
+        const ss = get('second');
+        if (hh === '00' && mm === '00' && ss === '00') return `${y}-${m}-${day}`;
+        return `${y}-${m}-${day} ${hh}:${mm}:${ss}`;
+      }
+
       /** Excel 序列日期常见范围（约 1900～2200 年） */
       function isExcelSerialDate(n) {
         return typeof n === 'number' && !Number.isNaN(n) && n > 200 && n < 200000;
@@ -140,43 +171,34 @@
       }
 
       /**
-       * 序列数 → 毫秒（与 Excel 一致）。
-       * date1904=false：1899-12-30 为 0 日（Windows 默认 1900 系统）。
-       * date1904=true：1904-01-01 为 serial 0（Mac 旧版等）。
+       * 序列数 → 写入多维表格的 UTC 毫秒（按中国时区理解 Excel 的日历与时刻）。
+       * date1904=false：1899-12-30 为 0 日；date1904=true：1904-01-01 为 serial 0。
        */
       function excelSerialToUtcMs(serial, date1904) {
-        const whole = Math.floor(serial);
-        const frac = serial - whole;
-        const epochMs = date1904
-          ? Date.UTC(1904, 0, 1) + whole * 86400000
-          : Date.UTC(1899, 11, 30) + whole * 86400000;
-        return Math.round(epochMs + frac * 86400000);
-      }
-
-      /** 用 SheetJS 解析序列（含 1900/1904）；注意 parse_date_code 返回小写 m/d 为月/日，大写 M 为「分」 */
-      function excelSerialToDate(serial, date1904) {
+        const d1904 = !!date1904;
         if (XLSX.SSF && typeof XLSX.SSF.parse_date_code === 'function') {
           try {
-            const o = XLSX.SSF.parse_date_code(serial, { date1904: !!date1904 });
+            const o = XLSX.SSF.parse_date_code(serial, { date1904: d1904 });
             if (o && o.y != null && o.m != null && o.d != null) {
-              return new Date(o.y, o.m - 1, o.d, o.H || 0, o.M || 0, o.S || 0);
+              return Math.round(
+                chinaWallTimeToUtcMs(o.y, o.m, o.d, o.H || 0, o.M || 0, o.S || 0, 0),
+              );
             }
           } catch {
             /* ignore */
           }
         }
-        return new Date(excelSerialToUtcMs(serial, !!date1904));
+        const whole = Math.floor(serial);
+        const frac = serial - whole;
+        const epochMs = d1904
+          ? Date.UTC(1904, 0, 1) + whole * 86400000
+          : Date.UTC(1899, 11, 30) + whole * 86400000;
+        return Math.round(epochMs + frac * 86400000);
       }
 
-      function formatDateTimeLocal(d) {
-        const y = d.getFullYear();
-        const m = String(d.getMonth() + 1).padStart(2, '0');
-        const day = String(d.getDate()).padStart(2, '0');
-        const hh = String(d.getHours()).padStart(2, '0');
-        const mm = String(d.getMinutes()).padStart(2, '0');
-        const ss = String(d.getSeconds()).padStart(2, '0');
-        if (hh === '00' && mm === '00' && ss === '00') return `${y}-${m}-${day}`;
-        return `${y}-${m}-${day} ${hh}:${mm}:${ss}`;
+      /** 用 SheetJS 解析序列（含 1900/1904）；小写 m/d 为月/日，大写 M 为分 */
+      function excelSerialToDate(serial, date1904) {
+        return new Date(excelSerialToUtcMs(serial, !!date1904));
       }
 
       function cellToDisplayString(cell, date1904) {
@@ -184,12 +206,12 @@
         if (cell === null || cell === undefined) return '';
         if (typeof cell === 'string') return cell.trim();
         if (typeof cell === 'number' && !Number.isNaN(cell)) {
-          if (isExcelSerialDate(cell)) return formatDateTimeLocal(excelSerialToDate(cell, d1904));
+          if (isExcelSerialDate(cell)) return formatDateTimeChina(new Date(excelSerialToUtcMs(cell, d1904)));
           return String(cell);
         }
         if (typeof cell === 'boolean') return cell ? 'true' : 'false';
         if (cell instanceof Date) {
-          return formatDateTimeLocal(cell);
+          return formatDateTimeChina(cell);
         }
         return String(cell).trim();
       }
@@ -228,8 +250,7 @@
       }
 
       /**
-       * yyyy/M/d、yyyy-M-d 及可选时间。
-       * 仅日期（无时间）用 UTC 午夜，避免本地午夜转成 UTC 落在「前一天」导致飞书日期少一天。
+       * yyyy/M/d、yyyy-M-d 及可选时间；数字按「中国时区」墙钟解析，与 Excel 在中国使用习惯一致。
        */
       function parseYmdHmsToMs(str) {
         const t = str.trim();
@@ -242,16 +263,16 @@
         const d = +m[3];
         const hasTime = m[4] !== undefined && m[4] !== '';
         if (!hasTime) {
-          return Date.UTC(y, mo - 1, d, 0, 0, 0, 0);
+          return Math.round(chinaWallTimeToUtcMs(y, mo, d, 0, 0, 0, 0));
         }
         const hh = +m[4];
         const mm = m[5] != null ? +m[5] : 0;
         const ss = m[6] != null ? +m[6] : 0;
-        const ms = new Date(y, mo - 1, d, hh, mm, ss, 0).getTime();
-        return Number.isNaN(ms) ? NaN : ms;
+        const out = chinaWallTimeToUtcMs(y, mo, d, hh, mm, ss, 0);
+        return Number.isNaN(out) ? NaN : Math.round(out);
       }
 
-      /** 将常见日期字符串或纯序列数字转为毫秒时间戳（写入多维表格日期字段） */
+      /** 将常见日期字符串或纯序列数字转为毫秒时间戳（写入多维表格；以中国时区为准） */
       function parseToTimestampMs(s, date1904) {
         const t = s.trim();
         if (!t) return NaN;
@@ -576,7 +597,7 @@
         <input type="file" id="file" accept=".xlsx,.xls" />
       </div>
 
-      <p class="hint">除唯一键列外，<strong>Excel 表头与多维表格字段名称完全一致</strong>的列会自动写入。日期按 Excel 工作簿日期系统（含 1904）与本地日历解析；人员列支持嵌入的 <code>ou_</code>/<code>on_</code>，姓名/邮箱会与<strong>本表人员列及创建人/修改人列</strong>中已有成员匹配；仍无法解析时尝试按「粘贴」方式写入（与在表格里直接输入相同）。多人用逗号分隔（单人多成员字段只取第一个）。</p>
+      <p class="hint">除唯一键列外，<strong>Excel 表头与多维表格字段名称完全一致</strong>的列会自动写入。<strong>日期一律按中国时区（Asia/Shanghai，UTC+8）</strong>与 Excel 工作簿日期系统（含 1904）解析并写入；人员列支持嵌入的 <code>ou_</code>/<code>on_</code>，姓名/邮箱会与<strong>本表人员列及创建人/修改人列</strong>中已有成员匹配；仍无法解析时尝试按「粘贴」方式写入。多人用逗号分隔（单人多成员字段只取第一个）。</p>
 
       ${state.err ? `<p class="err">${escapeHtml(state.err)}</p>` : ''}
 
