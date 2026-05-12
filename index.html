@@ -5,12 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Excel 导入 · 按字段匹配更新</title>
     <!--
-      单文件版说明：
-      1. 必须在「飞书多维表格 → 扩展脚本」宿主内打开，bitable 才可用。
-      2. 运行时会从 cdn.jsdelivr.net 拉取 xlsx 与 @lark-base-open/js-sdk（+esm）。
-         若扩展内白屏，请到开放平台为该应用配置「服务器域名白名单」，加入：
-         https://cdn.jsdelivr.net
-      3. 若贵司策略禁止外网 CDN，请改回使用仓库根目录的 npm run build，部署打包后的 docs/。
+      单文件扩展：样式与逻辑均在本文档内。
+      xlsx 与 @lark-base-open/js-sdk 通过下方 import 从 jsDelivr 加载（需 HTTPS 与域名白名单）。
+      部署：把本 index.html 放到静态站点根目录，或 GitHub Pages 根目录即可，无需 npm 打包。
     -->
     <style>
       * {
@@ -25,7 +22,7 @@
         color: #333;
       }
       #app {
-        max-width: 400px;
+        max-width: 480px;
         margin: 0 auto;
       }
       h3 {
@@ -50,6 +47,24 @@
         border-radius: 4px;
         font-size: 14px;
       }
+      #maps {
+        margin-top: 8px;
+      }
+      .row-map {
+        display: grid;
+        grid-template-columns: 1fr 1fr auto;
+        gap: 8px;
+        align-items: end;
+        margin-bottom: 10px;
+      }
+      .row-map label {
+        margin-top: 0;
+      }
+      .row-map .secondary {
+        margin-top: 18px;
+        padding: 6px 10px;
+        width: auto;
+      }
       button#start {
         width: 100%;
         margin-top: 4px;
@@ -63,6 +78,21 @@
       }
       button#start:disabled {
         opacity: 0.55;
+        cursor: not-allowed;
+      }
+      button.secondary {
+        margin-top: 8px;
+        padding: 8px 12px;
+        width: 100%;
+        background: #fff;
+        color: #1377ed;
+        border: 1px solid #1377ed;
+        border-radius: 4px;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      button.secondary:disabled {
+        opacity: 0.5;
         cursor: not-allowed;
       }
       .hint {
@@ -95,7 +125,11 @@
     <div id="app"></div>
     <script type="module">
       import * as XLSX from 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/+esm';
-      import { bitable, FieldType, IOpenSegmentType } from 'https://cdn.jsdelivr.net/npm/@lark-base-open/js-sdk@1.0.2/+esm';
+      import {
+        bitable,
+        FieldType,
+        IOpenSegmentType,
+      } from 'https://cdn.jsdelivr.net/npm/@lark-base-open/js-sdk@1.0.2/+esm';
 
       const WRITABLE_TYPES = new Set([
         FieldType.Text,
@@ -108,6 +142,9 @@
         FieldType.Progress,
         FieldType.Rating,
         FieldType.Barcode,
+        FieldType.DateTime,
+        FieldType.SingleSelect,
+        FieldType.MultiSelect,
       ]);
 
       const SKIP_MATCH_TYPES = new Set([
@@ -119,6 +156,20 @@
         FieldType.NotSupport,
         FieldType.Denied,
       ]);
+
+      function cellToDisplayString(cell) {
+        if (cell === null || cell === undefined) return '';
+        if (typeof cell === 'string') return cell.trim();
+        if (typeof cell === 'number' && !Number.isNaN(cell)) return String(cell);
+        if (typeof cell === 'boolean') return cell ? 'true' : 'false';
+        if (cell instanceof Date) {
+          const y = cell.getFullYear();
+          const m = String(cell.getMonth() + 1).padStart(2, '0');
+          const d = String(cell.getDate()).padStart(2, '0');
+          return `${y}-${m}-${d}`;
+        }
+        return String(cell).trim();
+      }
 
       function openCellToComparableString(val) {
         if (val === null || val === undefined) return '';
@@ -136,6 +187,12 @@
               return val.map((s) => (s.link || s.text || '').trim()).join('').trim();
             }
           }
+          if (first && typeof first === 'object' && ('id' in first || 'name' in first)) {
+            return val
+              .map((x) => (x.name ?? x.text ?? '').trim())
+              .filter(Boolean)
+              .join(',');
+          }
         }
         if (typeof val === 'object' && val !== null && 'text' in val) {
           return String(val.text ?? '').trim();
@@ -143,7 +200,7 @@
         return String(val).trim();
       }
 
-      function excelCellToOpenValue(fieldType, raw) {
+      function excelStringToOpenValue(fieldType, raw, selectLowerToId) {
         const s = raw.trim();
         if (s === '') return null;
         switch (fieldType) {
@@ -170,6 +227,30 @@
             const low = s.toLowerCase();
             return ['true', '1', 'yes', 'y', '是', '✓', 'x'].includes(low);
           }
+          case FieldType.DateTime: {
+            const t = Date.parse(s.replace(/\./g, '-'));
+            if (Number.isNaN(t)) return null;
+            return t;
+          }
+          case FieldType.SingleSelect: {
+            if (!selectLowerToId) return null;
+            const id = selectLowerToId.get(s.toLowerCase());
+            if (!id) return null;
+            return { id, text: s };
+          }
+          case FieldType.MultiSelect: {
+            if (!selectLowerToId) return null;
+            const parts = s
+              .split(/[,，;；、\s]+/)
+              .map((p) => p.trim())
+              .filter(Boolean);
+            const out = [];
+            for (const p of parts) {
+              const id = selectLowerToId.get(p.toLowerCase());
+              if (id) out.push({ id, text: p });
+            }
+            return out.length ? out : null;
+          }
           default:
             return null;
         }
@@ -182,18 +263,18 @@
           const matrix = XLSX.utils.sheet_to_json(sheet, {
             header: 1,
             defval: '',
-            raw: false,
+            raw: true,
           });
           if (!matrix.length) return { headers: [], rows: [] };
           const headers = matrix[0].map((h) => String(h ?? '').trim());
           const rows = [];
           for (let r = 1; r < matrix.length; r++) {
             const line = matrix[r];
-            if (!line || !line.some((c) => String(c ?? '').trim() !== '')) continue;
+            if (!line || !line.some((c) => cellToDisplayString(c) !== '')) continue;
             const obj = {};
             for (let c = 0; c < headers.length; c++) {
               const key = headers[c] || `列${c + 1}`;
-              obj[key] = String(line[c] ?? '').trim();
+              obj[key] = cellToDisplayString(line[c]);
             }
             rows.push(obj);
           }
@@ -240,6 +321,30 @@
         return { ...state, log: next };
       }
 
+      async function prefetchSelectNameMaps(table, mappings, metaById) {
+        const byField = new Map();
+        for (const m of mappings) {
+          const meta = metaById.get(m.fieldId);
+          if (!meta || byField.has(m.fieldId)) continue;
+          if (meta.type === FieldType.SingleSelect) {
+            const f = await table.getFieldById(m.fieldId);
+            const opts = await f.getOptions();
+            byField.set(
+              m.fieldId,
+              new Map(opts.map((o) => [o.name.trim().toLowerCase(), o.id])),
+            );
+          } else if (meta.type === FieldType.MultiSelect) {
+            const f = await table.getFieldById(m.fieldId);
+            const opts = await f.getOptions();
+            byField.set(
+              m.fieldId,
+              new Map(opts.map((o) => [o.name.trim().toLowerCase(), o.id])),
+            );
+          }
+        }
+        return byField;
+      }
+
       async function bootstrap() {
         const root = document.querySelector('#app');
         if (!root) return;
@@ -251,6 +356,7 @@
           excelRows: [],
           tableKeyFieldId: '',
           excelKeyHeader: '',
+          mappings: [],
           log: '',
           busy: false,
           err: '',
@@ -301,7 +407,7 @@
       <h3>Excel 导入 · 按字段匹配更新</h3>
 
       <div class="form-item">
-        <label>选择匹配唯一字段（表格中的列）</label>
+        <label>1. 选择表格中用于匹配的唯一字段</label>
         <select id="tableKey" ${state.ready && keyOpts ? '' : 'disabled'}>
           <option value="">${state.ready ? '— 请选择 —' : '加载中…'}</option>
           ${keyOpts}
@@ -309,19 +415,51 @@
       </div>
 
       <div class="form-item">
-        <label>Excel 中作为唯一键的列（表头名，须与首行一致）</label>
+        <label>2. 上传 Excel 后，选择 Excel 中作为唯一键的列</label>
         <select id="excelKey" ${state.excelHeaders.length ? '' : 'disabled'}>
           <option value="">${state.excelHeaders.length ? '— 请选择 —' : '请先上传 Excel'}</option>
           ${exOpts}
         </select>
       </div>
 
-      <p class="hint">其余列：当 Excel 表头与多维表格<strong>字段名称</strong>完全一致时，会自动写入（仅支持文本/数字/电话/链接/邮箱/勾选/货币/进度/评分/条码等）。</p>
-
       <div class="form-item">
-        <label>上传 Excel 文件（读第一个工作表）</label>
+        <label>3. 上传 Excel（第一个工作表；单元格不论原类型，均转成文本再写入）</label>
         <input type="file" id="file" accept=".xlsx,.xls" />
       </div>
+
+      <p class="hint">4. 指定<strong>需要更新的列</strong>（单选/多选请填与选项<strong>名称</strong>一致；多选可用逗号分隔）</p>
+
+      <div id="maps">
+        ${state.mappings
+          .map(
+            (m, i) => `
+        <div class="row-map" data-i="${i}">
+          <div>
+            <label>Excel 列</label>
+            <select class="ex" data-i="${i}">
+              <option value="">—</option>
+              ${state.excelHeaders.map((h) => `<option value="${escapeAttr(h)}" ${h === m.excelHeader ? 'selected' : ''}>${escapeHtml(h)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label>表格字段</label>
+            <select class="tb" data-i="${i}">
+              <option value="">—</option>
+              ${state.fieldMetas
+                .filter((fm) => WRITABLE_TYPES.has(fm.type))
+                .map(
+                  (f) =>
+                    `<option value="${escapeAttr(f.id)}" ${f.id === m.fieldId ? 'selected' : ''}>${escapeHtml(f.name)}</option>`,
+                )
+                .join('')}
+            </select>
+          </div>
+          <button type="button" class="secondary rm" data-i="${i}">删除</button>
+        </div>`,
+          )
+          .join('')}
+      </div>
+      <button type="button" class="secondary" id="addMap" ${state.excelHeaders.length && state.ready ? '' : 'disabled'}>添加一列映射</button>
 
       ${state.err ? `<p class="err">${escapeHtml(state.err)}</p>` : ''}
 
@@ -355,9 +493,10 @@
                   excelHeaders: headers,
                   excelRows: rows,
                   excelKeyHeader: headers[0] ?? '',
+                  mappings: [],
                   err: '',
                 },
-                `✅ Excel 读取完成，共 ${rows.length} 条数据`,
+                `✅ Excel 读取完成，共 ${rows.length} 条；请点击「添加一列映射」指定要更新的列。`,
               );
             } catch (er) {
               state = printLog(
@@ -365,11 +504,43 @@
                   ...state,
                   excelHeaders: [],
                   excelRows: [],
+                  mappings: [],
                   err: er instanceof Error ? er.message : String(er),
                 },
                 `❌ Excel 读取失败：${er instanceof Error ? er.message : String(er)}`,
               );
             }
+            render();
+          });
+
+          app.querySelectorAll('select.ex').forEach((el) => {
+            el.addEventListener('change', () => {
+              const i = Number(el.dataset.i);
+              const next = [...state.mappings];
+              if (next[i]) next[i] = { ...next[i], excelHeader: el.value };
+              state = { ...state, mappings: next };
+            });
+          });
+          app.querySelectorAll('select.tb').forEach((el) => {
+            el.addEventListener('change', () => {
+              const i = Number(el.dataset.i);
+              const next = [...state.mappings];
+              if (next[i]) next[i] = { ...next[i], fieldId: el.value };
+              state = { ...state, mappings: next };
+            });
+          });
+          app.querySelectorAll('button.rm').forEach((el) => {
+            el.addEventListener('click', () => {
+              const i = Number(el.dataset.i);
+              state = { ...state, mappings: state.mappings.filter((_, j) => j !== i) };
+              render();
+            });
+          });
+
+          app.querySelector('#addMap')?.addEventListener('click', () => {
+            const h = state.excelHeaders[0] ?? '';
+            const f = state.fieldMetas.find((fm) => WRITABLE_TYPES.has(fm.type))?.id ?? '';
+            state = { ...state, mappings: [...state.mappings, { excelHeader: h, fieldId: f }] };
             render();
           });
 
@@ -379,7 +550,7 @@
         async function runUpdate() {
           if (state.busy) return;
           if (!state.tableKeyFieldId) {
-            state = printLog(state, '❌ 请先在表格中选择「匹配唯一字段」');
+            state = printLog(state, '❌ 请选择表格中的「匹配唯一字段」');
             render();
             return;
           }
@@ -393,6 +564,17 @@
             render();
             return;
           }
+          const usable = state.mappings.filter((m) => m.excelHeader && m.fieldId);
+          if (!usable.length) {
+            state = printLog(state, '❌ 请至少添加一条「Excel 列 → 表格字段」映射');
+            render();
+            return;
+          }
+          if (usable.some((m) => m.fieldId === state.tableKeyFieldId)) {
+            state = printLog(state, '❌ 映射里不要包含「匹配键」字段本身');
+            render();
+            return;
+          }
 
           state = { ...state, busy: true, err: '' };
           render();
@@ -401,10 +583,12 @@
 
           try {
             const table = await bitable.base.getActiveTable();
-            const metaByName = new Map();
+            const metaById = new Map();
             for (const fm of state.fieldMetas) {
-              metaByName.set(fm.name.trim(), fm);
+              metaById.set(fm.id, fm);
             }
+
+            const nameMaps = await prefetchSelectNameMaps(table, usable, metaById);
 
             const excelByKey = new Map();
             for (const row of state.excelRows) {
@@ -430,21 +614,24 @@
               matched++;
 
               const fields = {};
-              for (const [header, cellStr] of Object.entries(row)) {
-                if (header === state.excelKeyHeader) continue;
-                const meta = metaByName.get(header.trim());
-                if (!meta || meta.id === state.tableKeyFieldId) continue;
+              for (const map of usable) {
+                const meta = metaById.get(map.fieldId);
+                if (!meta) continue;
+                const cellStr = row[map.excelHeader] ?? '';
                 const ft = meta.type;
-                if (!WRITABLE_TYPES.has(ft)) continue;
-                const val = excelCellToOpenValue(ft, cellStr);
-                if (val !== null) fields[meta.id] = val;
+                const selectMap =
+                  ft === FieldType.SingleSelect || ft === FieldType.MultiSelect
+                    ? nameMaps.get(map.fieldId)
+                    : undefined;
+                const val = excelStringToOpenValue(ft, cellStr, selectMap);
+                if (val !== null) fields[map.fieldId] = val;
               }
 
               if (Object.keys(fields).length) {
                 updates.push({ recordId: rec.recordId, fields });
               }
             }
-            state = printLog(state, `🔗 键匹配成功：${matched} 条；待写入字段的记录：${updates.length} 条`);
+            state = printLog(state, `🔗 键匹配：${matched} 条；待写入：${updates.length} 条`);
             render();
 
             const chunk = 200;
@@ -469,9 +656,9 @@
       }
 
       bootstrap().catch((e) => {
-        const app = document.querySelector('#app');
-        if (app) {
-          app.innerHTML = `<p class="err">脚本依赖加载失败（请检查网络或将 cdn.jsdelivr.net 加入白名单）：${escapeHtml(
+        const el = document.querySelector('#app');
+        if (el) {
+          el.innerHTML = `<p class="err">依赖加载失败（请检查网络或白名单 cdn.jsdelivr.net）：${escapeHtml(
             e instanceof Error ? e.message : String(e),
           )}</p>`;
         }
