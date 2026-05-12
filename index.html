@@ -157,9 +157,95 @@
         return `${y}-${m}-${day} ${hh}:${mm}:${ss}`;
       }
 
-      /** Excel 序列日期常见范围（约 1900～2200 年） */
+      /** Excel 序列日期常见范围（约 1900～2200 年，用于已转字符串的单元格） */
       function isExcelSerialDate(n) {
         return typeof n === 'number' && !Number.isNaN(n) && n > 200 && n < 200000;
+      }
+
+      /** 工作表单元格是否为 Excel「日期/时间」类型（看格式串，避免把普通数字当日期） */
+      function sheetCellIsDateFormatted(cell) {
+        if (!cell || cell.v === '' || cell.v === null || cell.v === undefined) return false;
+        if (cell.t === 'd') return true;
+        if (cell.t === 'n' && typeof cell.v === 'number') {
+          const z = cell.z;
+          if (
+            z &&
+            XLSX.SSF &&
+            typeof XLSX.SSF.is_date === 'function' &&
+            XLSX.SSF.is_date(z)
+          ) {
+            return true;
+          }
+          /** 自定义数字格式中 SheetJS 未识别的日期/时间片段 */
+          if (z && isDateLikeCustomExcelFormat(z)) return true;
+        }
+        return false;
+      }
+
+      /**
+       * 识别「自定义」等格式串是否表示日期/时间（补充 SSF.is_date 未覆盖的情况）。
+       * 先去掉引号内文字，避免 "订单号"0 等误判。
+       */
+      function isDateLikeCustomExcelFormat(z) {
+        if (!z || typeof z !== 'string') return false;
+        const raw = z.trim();
+        if (/^general$/i.test(raw) || /^@$/i.test(raw) || /g\/通用格式/i.test(z)) return false;
+        const stripQuoted = raw.replace(/"(?:[^"\\]|\\.)*"/g, '');
+        const core = stripQuoted.replace(/\[[^\]]*\]/g, ' ');
+        if (!/[a-z\u4e00-\u9fff]/i.test(core)) return false;
+        if (/^(?:[#0?,._\-+$\s;\\/*]|\\[^\\])*$/i.test(core)) return false;
+        const u = core.toUpperCase();
+        if (
+          /\bY{1,4}\b/.test(u) ||
+          /\bD{1,4}\b/.test(u) ||
+          /\bH{1,2}\b/.test(u) ||
+          /\bS{1,2}\b/.test(u) ||
+          /\bQ{1,2}\b/.test(u) ||
+          /\bA{3,5}\b/.test(u) ||
+          /\b(AM\/PM|A\/P)\b/i.test(stripQuoted) ||
+          /\[H+\]|\[M+\]|\[S+\]/i.test(stripQuoted) ||
+          /年|月|日|时|分|秒|星期|周|季度/.test(stripQuoted)
+        ) {
+          return true;
+        }
+        if (/\bM{1,5}\b/.test(u)) {
+          if (/\bM\/D\b|\bD\/M\b|\bM-D\b|\bD-M\b/i.test(stripQuoted)) return true;
+          if (/H{1,2}\s*:\s*M{1,2}/i.test(stripQuoted)) return true;
+          if (/年|月/.test(stripQuoted)) return true;
+        }
+        return false;
+      }
+
+      /**
+       * 从 Excel 单元格原始值得到写入多维表格「日期」字段的 UTC 毫秒。
+       * 仅当单元格为日期/时间格式（或日期类型）时，用序列号换算；否则走文本解析。
+       */
+      function excelRawToBitableTimestampMs(rawWrap, textFallback, date1904) {
+        let raw = rawWrap;
+        let excelDate = false;
+        if (
+          rawWrap &&
+          typeof rawWrap === 'object' &&
+          !Array.isArray(rawWrap) &&
+          Object.prototype.hasOwnProperty.call(rawWrap, 'value')
+        ) {
+          raw = rawWrap.value;
+          excelDate = !!rawWrap.excelDate;
+        }
+        if (excelDate && typeof raw === 'number' && !Number.isNaN(raw)) {
+          return excelSerialToUtcMs(raw, !!date1904);
+        }
+        if (excelDate && raw instanceof Date && !Number.isNaN(raw.getTime())) {
+          const y = raw.getFullYear();
+          const mo = raw.getMonth() + 1;
+          const d = raw.getDate();
+          const hh = raw.getHours();
+          const mi = raw.getMinutes();
+          const se = raw.getSeconds();
+          const ms = raw.getMilliseconds();
+          return Math.round(chinaWallTimeToUtcMs(y, mo, d, hh, mi, se, ms));
+        }
+        return parseToTimestampMs(String(textFallback ?? '').trim(), !!date1904);
       }
 
       function readWorkbookDate1904(wb) {
@@ -428,7 +514,8 @@
 
       function parseExcel(file) {
         return file.arrayBuffer().then((buf) => {
-          const wb = XLSX.read(buf, { type: 'array', cellDates: true });
+          /** cellDates:false 使「日期」格式单元格保持为序列数字，与 Excel 存储一致 */
+          const wb = XLSX.read(buf, { type: 'array', cellDates: false });
           const sheet = wb.Sheets[wb.SheetNames[0]];
           const matrix = XLSX.utils.sheet_to_json(sheet, {
             header: 1,
@@ -440,12 +527,32 @@
           const date1904 = readWorkbookDate1904(wb);
           const rows = [];
           for (let r = 1; r < matrix.length; r++) {
-            const line = matrix[r];
-            if (!line || !line.some((c) => cellToDisplayString(c, date1904) !== '')) continue;
-            const obj = {};
+            const hasAny = headers.some((_, c) => {
+              const addr = XLSX.utils.encode_cell({ r, c });
+              const sc = sheet[addr];
+              const v = sc && Object.prototype.hasOwnProperty.call(sc, 'v') ? sc.v : '';
+              return cellToDisplayString(v, date1904) !== '';
+            });
+            if (!hasAny) continue;
+            const obj = { __raw: Object.create(null) };
             for (let c = 0; c < headers.length; c++) {
               const key = headers[c] || `列${c + 1}`;
-              obj[key] = cellToDisplayString(line[c], date1904);
+              const addr = XLSX.utils.encode_cell({ r, c });
+              const cell = sheet[addr];
+              const rawV = cell && Object.prototype.hasOwnProperty.call(cell, 'v') ? cell.v : '';
+              let excelDate = sheetCellIsDateFormatted(cell);
+              if (
+                !excelDate &&
+                cell &&
+                cell.t === 'n' &&
+                (!cell.z || String(cell.z).trim() === '') &&
+                typeof rawV === 'number' &&
+                isExcelSerialDate(rawV)
+              ) {
+                excelDate = true;
+              }
+              obj.__raw[key] = { value: rawV, excelDate };
+              obj[key] = cellToDisplayString(rawV, date1904);
             }
             rows.push(obj);
           }
@@ -593,11 +700,11 @@
       </div>
 
       <div class="form-item">
-        <label>3. 上传 Excel（第一个工作表；单元格不论原类型，均转成文本再写入）</label>
+        <label>3. 上传 Excel（第一个工作表；日期列按单元格<strong>原始序列值</strong>写入多维表格，其余列按文本匹配）</label>
         <input type="file" id="file" accept=".xlsx,.xls" />
       </div>
 
-      <p class="hint">除唯一键列外，<strong>Excel 表头与多维表格字段名称完全一致</strong>的列会自动写入。<strong>日期一律按中国时区（Asia/Shanghai，UTC+8）</strong>与 Excel 工作簿日期系统（含 1904）解析并写入；人员列支持嵌入的 <code>ou_</code>/<code>on_</code>，姓名/邮箱会与<strong>本表人员列及创建人/修改人列</strong>中已有成员匹配；仍无法解析时尝试按「粘贴」方式写入。多人用逗号分隔（单人多成员字段只取第一个）。</p>
+      <p class="hint">除唯一键列外，<strong>Excel 表头与多维表格字段名称完全一致</strong>的列会自动写入。<strong>多维表格「日期」列</strong>：Excel 为<strong>日期/时间数字格式</strong>（内置或<strong>自定义</strong>格式串中含年月日时分秒、星期等）时，用<strong>序列号</strong>换算并按中国时区写入；无格式串且为典型序列时也会按日期处理；否则按文本解析。人员列支持 <code>ou_</code>/<code>on_</code> 嵌入；姓名/邮箱与本表人员列及创建人/修改人列匹配；无法解析时尝试「粘贴」式写入；多人用逗号分隔（单人多成员字段只取第一个）。</p>
 
       ${state.err ? `<p class="err">${escapeHtml(state.err)}</p>` : ''}
 
@@ -714,7 +821,7 @@
 
               const fields = {};
               for (const [header, cellStr] of Object.entries(row)) {
-                if (header === state.excelKeyHeader) continue;
+                if (header === '__raw' || header === state.excelKeyHeader) continue;
                 const meta = metaByName.get(header.trim());
                 if (!meta || meta.id === state.tableKeyFieldId) continue;
                 const ft = meta.type;
@@ -728,6 +835,17 @@
                   meta.property &&
                   typeof meta.property.multiple === 'boolean' &&
                   meta.property.multiple;
+
+                if (ft === FieldType.DateTime) {
+                  const rawCell = row.__raw && row.__raw[header];
+                  const ms = excelRawToBitableTimestampMs(
+                    rawCell,
+                    cellStr,
+                    state.excelDate1904,
+                  );
+                  if (!Number.isNaN(ms)) fields[meta.id] = ms;
+                  continue;
+                }
 
                 if (ft === FieldType.User) {
                   const uval = excelStringToOpenUsers(cellStr, !!userMultiple, userIdIndex);
