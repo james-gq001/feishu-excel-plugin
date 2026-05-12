@@ -131,25 +131,41 @@
         return typeof n === 'number' && !Number.isNaN(n) && n > 200 && n < 200000;
       }
 
-      /** 序列数 → UTC 毫秒（与 Excel 1899-12-30 为 0 日起算一致） */
-      function excelSerialToUtcMs(serial) {
+      function readWorkbookDate1904(wb) {
+        try {
+          return !!(wb && wb.Workbook && wb.Workbook.WBProps && wb.Workbook.WBProps.date1904);
+        } catch {
+          return false;
+        }
+      }
+
+      /**
+       * 序列数 → 毫秒（与 Excel 一致）。
+       * date1904=false：1899-12-30 为 0 日（Windows 默认 1900 系统）。
+       * date1904=true：1904-01-01 为 serial 0（Mac 旧版等）。
+       */
+      function excelSerialToUtcMs(serial, date1904) {
         const whole = Math.floor(serial);
         const frac = serial - whole;
-        const epochMs = Date.UTC(1899, 11, 30) + whole * 86400000;
+        const epochMs = date1904
+          ? Date.UTC(1904, 0, 1) + whole * 86400000
+          : Date.UTC(1899, 11, 30) + whole * 86400000;
         return Math.round(epochMs + frac * 86400000);
       }
 
-      /** 用 SheetJS 解析序列（含 1900 闰年修正），失败则回退 excelSerialToUtcMs */
-      function excelSerialToDate(serial) {
+      /** 用 SheetJS 解析序列（含 1900/1904）；注意 parse_date_code 返回小写 m/d 为月/日，大写 M 为「分」 */
+      function excelSerialToDate(serial, date1904) {
         if (XLSX.SSF && typeof XLSX.SSF.parse_date_code === 'function') {
           try {
-            const o = XLSX.SSF.parse_date_code(serial);
-            if (o && o.y) return new Date(o.y, o.M - 1, o.D, o.H || 0, o.m || 0, o.S || 0);
+            const o = XLSX.SSF.parse_date_code(serial, { date1904: !!date1904 });
+            if (o && o.y != null && o.m != null && o.d != null) {
+              return new Date(o.y, o.m - 1, o.d, o.H || 0, o.M || 0, o.S || 0);
+            }
           } catch {
             /* ignore */
           }
         }
-        return new Date(excelSerialToUtcMs(serial));
+        return new Date(excelSerialToUtcMs(serial, !!date1904));
       }
 
       function formatDateTimeLocal(d) {
@@ -163,11 +179,12 @@
         return `${y}-${m}-${day} ${hh}:${mm}:${ss}`;
       }
 
-      function cellToDisplayString(cell) {
+      function cellToDisplayString(cell, date1904) {
+        const d1904 = !!date1904;
         if (cell === null || cell === undefined) return '';
         if (typeof cell === 'string') return cell.trim();
         if (typeof cell === 'number' && !Number.isNaN(cell)) {
-          if (isExcelSerialDate(cell)) return formatDateTimeLocal(excelSerialToDate(cell));
+          if (isExcelSerialDate(cell)) return formatDateTimeLocal(excelSerialToDate(cell, d1904));
           return String(cell);
         }
         if (typeof cell === 'boolean') return cell ? 'true' : 'false';
@@ -210,14 +227,40 @@
         return String(val).trim();
       }
 
-      /** 将常见日期字符串或纯序列数字转为毫秒时间戳 */
-      function parseToTimestampMs(s) {
+      /**
+       * yyyy/M/d、yyyy-M-d 及可选时间。
+       * 仅日期（无时间）用 UTC 午夜，避免本地午夜转成 UTC 落在「前一天」导致飞书日期少一天。
+       */
+      function parseYmdHmsToMs(str) {
+        const t = str.trim();
+        const m = t.match(
+          /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/,
+        );
+        if (!m) return NaN;
+        const y = +m[1];
+        const mo = +m[2];
+        const d = +m[3];
+        const hasTime = m[4] !== undefined && m[4] !== '';
+        if (!hasTime) {
+          return Date.UTC(y, mo - 1, d, 0, 0, 0, 0);
+        }
+        const hh = +m[4];
+        const mm = m[5] != null ? +m[5] : 0;
+        const ss = m[6] != null ? +m[6] : 0;
+        const ms = new Date(y, mo - 1, d, hh, mm, ss, 0).getTime();
+        return Number.isNaN(ms) ? NaN : ms;
+      }
+
+      /** 将常见日期字符串或纯序列数字转为毫秒时间戳（写入多维表格日期字段） */
+      function parseToTimestampMs(s, date1904) {
         const t = s.trim();
         if (!t) return NaN;
         const num = Number(t);
         if (!Number.isNaN(num) && /^\d+(\.\d+)?$/.test(t) && isExcelSerialDate(num)) {
-          return excelSerialToUtcMs(num);
+          return excelSerialToUtcMs(num, !!date1904);
         }
+        const ymdMs = parseYmdHmsToMs(t);
+        if (!Number.isNaN(ymdMs)) return ymdMs;
         const normalized = t.replace(/\./g, '-').replace(/\//g, '-');
         let ms = Date.parse(normalized);
         if (Number.isNaN(ms)) ms = Date.parse(t);
@@ -225,14 +268,27 @@
       }
 
       /**
-       * 人员字段写入要求：IOpenUser.id 必须是飞书 open_id（ou_ 开头）。
-       * 邮箱、姓名不能作为 id，否则会报 please check the correctness of user id。
-       * 对邮箱/姓名：用当前表中已有人员单元格建索引后再解析（见 buildUserOpenIdIndex）。
+       * 人员字段：IOpenUser.id 须为有效用户 id（通常 ou_ 开头）。
+       * 支持整格为 ou_/on_、或「姓名 + 嵌入的 ou_xxx」导出串；姓名/邮箱先查索引（含创建人/修改人列）。
        */
       function excelStringToOpenUsers(raw, allowMultiple, userIdIndex) {
         const byEmail = userIdIndex && userIdIndex.byEmail;
         const byName = userIdIndex && userIdIndex.byName;
-        const parts = raw
+        const full = raw.trim();
+        if (!full) return null;
+
+        const allOu = full.match(/ou_[\w-]+/gi);
+        if (allOu && allOu.length) {
+          const pick = allowMultiple ? allOu : allOu.slice(0, 1);
+          return pick.map((oid) => ({ id: oid }));
+        }
+        const allOn = full.match(/on_[\w-]+/gi);
+        if (allOn && allOn.length) {
+          const pick = allowMultiple ? allOn : allOn.slice(0, 1);
+          return pick.map((oid) => ({ id: oid }));
+        }
+
+        const parts = full
           .split(/[,，;；、\s]+/)
           .map((p) => p.trim())
           .filter(Boolean);
@@ -260,27 +316,32 @@
         return list.length ? list : null;
       }
 
-      /** 从当前表所有「人员」列已有单元格收集 name / email / enName → open_id，供 Excel 姓名或邮箱对齐 */
+      function indexOpenUserObject(u, byName, byEmail) {
+        if (!u || typeof u !== 'object' || typeof u.id !== 'string') return;
+        const oid = u.id;
+        if (!/^ou_[\w-]+$/i.test(oid)) return;
+        byName.set(normKey(oid), oid);
+        if (u.name && String(u.name).trim()) byName.set(normKey(String(u.name).trim()), oid);
+        if (u.enName && String(u.enName).trim()) byName.set(normKey(String(u.enName).trim()), oid);
+        if (u.email && String(u.email).trim()) byEmail.set(normKey(String(u.email).trim()), oid);
+      }
+
+      /** 从人员列 + 创建人/修改人列已有值建索引，供姓名/邮箱反查 open_id */
       function buildUserOpenIdIndex(records, fieldMetas) {
         const byName = new Map();
         const byEmail = new Map();
-        const userFieldIds = fieldMetas
-          .filter((m) => m.type === FieldType.User)
-          .map((m) => m.id);
+        const userLikeTypes = new Set([
+          FieldType.User,
+          FieldType.CreatedUser,
+          FieldType.ModifiedUser,
+        ]);
+        const fieldIds = fieldMetas.filter((m) => userLikeTypes.has(m.type)).map((m) => m.id);
         for (const rec of records) {
-          for (const fid of userFieldIds) {
+          for (const fid of fieldIds) {
             const v = rec.fields[fid];
             if (v === null || v === undefined) continue;
             const arr = Array.isArray(v) ? v : [v];
-            for (const u of arr) {
-              if (!u || typeof u !== 'object' || typeof u.id !== 'string') continue;
-              const oid = u.id;
-              if (!/^ou_[\w-]+$/i.test(oid)) continue;
-              byName.set(normKey(oid), oid);
-              if (u.name && String(u.name).trim()) byName.set(normKey(String(u.name).trim()), oid);
-              if (u.enName && String(u.enName).trim()) byName.set(normKey(String(u.enName).trim()), oid);
-              if (u.email && String(u.email).trim()) byEmail.set(normKey(String(u.email).trim()), oid);
-            }
+            for (const u of arr) indexOpenUserObject(u, byName, byEmail);
           }
         }
         return { byName, byEmail };
@@ -288,8 +349,7 @@
 
       function excelStringToOpenValue(fieldType, raw, helpers) {
         const selectLowerToId = helpers && helpers.selectLowerToId;
-        const userMultiple = helpers && helpers.userMultiple;
-        const userIdIndex = helpers && helpers.userIdIndex;
+        const date1904 = helpers && helpers.date1904;
         const s = raw.trim();
         if (s === '') return null;
         switch (fieldType) {
@@ -317,12 +377,9 @@
             return ['true', '1', 'yes', 'y', '是', '✓', 'x'].includes(low);
           }
           case FieldType.DateTime: {
-            const ms = parseToTimestampMs(s);
+            const ms = parseToTimestampMs(s, !!date1904);
             if (Number.isNaN(ms)) return null;
             return ms;
-          }
-          case FieldType.User: {
-            return excelStringToOpenUsers(s, !!userMultiple, userIdIndex);
           }
           case FieldType.SingleSelect: {
             if (!selectLowerToId) return null;
@@ -357,20 +414,21 @@
             defval: '',
             raw: true,
           });
-          if (!matrix.length) return { headers: [], rows: [] };
+          if (!matrix.length) return { headers: [], rows: [], date1904: false };
           const headers = matrix[0].map((h) => String(h ?? '').trim());
+          const date1904 = readWorkbookDate1904(wb);
           const rows = [];
           for (let r = 1; r < matrix.length; r++) {
             const line = matrix[r];
-            if (!line || !line.some((c) => cellToDisplayString(c) !== '')) continue;
+            if (!line || !line.some((c) => cellToDisplayString(c, date1904) !== '')) continue;
             const obj = {};
             for (let c = 0; c < headers.length; c++) {
               const key = headers[c] || `列${c + 1}`;
-              obj[key] = cellToDisplayString(line[c]);
+              obj[key] = cellToDisplayString(line[c], date1904);
             }
             rows.push(obj);
           }
-          return { headers, rows };
+          return { headers, rows, date1904 };
         });
       }
 
@@ -445,6 +503,7 @@
           fieldMetas: [],
           excelHeaders: [],
           excelRows: [],
+          excelDate1904: false,
           tableKeyFieldId: '',
           excelKeyHeader: '',
           log: '',
@@ -517,7 +576,7 @@
         <input type="file" id="file" accept=".xlsx,.xls" />
       </div>
 
-      <p class="hint">除唯一键列外，<strong>Excel 表头与多维表格字段名称完全一致</strong>的列会自动写入。日期按 Excel 原值解析；人员列须填 <code>ou_</code> 开头的 open_id（可选 <code>on_</code>）；填邮箱或姓名时，会与<strong>本表中任一人员列已出现过的成员</strong>匹配（未在表中出现过的无法解析）。多人用逗号分隔（单人多成员字段只取第一个）。</p>
+      <p class="hint">除唯一键列外，<strong>Excel 表头与多维表格字段名称完全一致</strong>的列会自动写入。日期按 Excel 工作簿日期系统（含 1904）与本地日历解析；人员列支持嵌入的 <code>ou_</code>/<code>on_</code>，姓名/邮箱会与<strong>本表人员列及创建人/修改人列</strong>中已有成员匹配；仍无法解析时尝试按「粘贴」方式写入（与在表格里直接输入相同）。多人用逗号分隔（单人多成员字段只取第一个）。</p>
 
       ${state.err ? `<p class="err">${escapeHtml(state.err)}</p>` : ''}
 
@@ -543,13 +602,14 @@
             state = printLog({ ...state, err: '' }, '📎 正在读取 Excel…');
             render();
             try {
-              const { headers, rows } = await parseExcel(f);
+              const { headers, rows, date1904 } = await parseExcel(f);
               if (!headers.length) throw new Error('未解析到表头');
               state = printLog(
                 {
                   ...state,
                   excelHeaders: headers,
                   excelRows: rows,
+                  excelDate1904: !!date1904,
                   excelKeyHeader: headers[0] ?? '',
                   err: '',
                 },
@@ -561,6 +621,7 @@
                   ...state,
                   excelHeaders: [],
                   excelRows: [],
+                  excelDate1904: false,
                   err: er instanceof Error ? er.message : String(er),
                 },
                 `❌ Excel 读取失败：${er instanceof Error ? er.message : String(er)}`,
@@ -620,6 +681,7 @@
             const userIdIndex = buildUserOpenIdIndex(records, state.fieldMetas);
 
             const updates = [];
+            const userCellFallbacks = [];
             let matched = 0;
             for (const rec of records) {
               const raw = rec.fields[state.tableKeyFieldId];
@@ -645,10 +707,22 @@
                   meta.property &&
                   typeof meta.property.multiple === 'boolean' &&
                   meta.property.multiple;
+
+                if (ft === FieldType.User) {
+                  const uval = excelStringToOpenUsers(cellStr, !!userMultiple, userIdIndex);
+                  if (uval !== null) fields[meta.id] = uval;
+                  else if (String(cellStr).trim())
+                    userCellFallbacks.push({
+                      recordId: rec.recordId,
+                      fieldId: meta.id,
+                      raw: String(cellStr).trim(),
+                    });
+                  continue;
+                }
+
                 const val = excelStringToOpenValue(ft, cellStr, {
                   selectLowerToId,
-                  userMultiple,
-                  userIdIndex,
+                  date1904: state.excelDate1904,
                 });
                 if (val !== null) fields[meta.id] = val;
               }
@@ -667,6 +741,22 @@
               await table.setRecords(slice);
               done += slice.length;
               state = printLog(state, `⬆️ 已提交 ${done} / ${updates.length}`);
+              render();
+            }
+            if (userCellFallbacks.length) {
+              let fbOk = 0;
+              for (const p of userCellFallbacks) {
+                try {
+                  await table.setCellValue(p.fieldId, p.recordId, p.raw);
+                  fbOk++;
+                } catch {
+                  /* 与在单元格粘贴姓名失败时一致，跳过 */
+                }
+              }
+              state = printLog(
+                state,
+                `👤 人员列按「粘贴」补充写入：${fbOk} / ${userCellFallbacks.length} 成功（其余请使用嵌入 ou_ 或确保姓名/邮箱在表中创建人/修改人/人员列曾出现）。`,
+              );
               render();
             }
             state = printLog(state, '🎉 全部执行完成');
